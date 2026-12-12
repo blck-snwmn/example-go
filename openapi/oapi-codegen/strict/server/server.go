@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/blck-snwmn/example-go/openapi/oapi-codegen/strict/gen"
 	"github.com/oapi-codegen/nullable"
@@ -17,6 +18,9 @@ type user struct {
 	Age   *int32
 }
 
+// usersMu guards users, which CreateUser changes while other requests read it.
+var usersMu sync.RWMutex
+
 var users = map[string]user{
 	"1": {ID: "1", Name: "Alice", Email: "alice@example.com", Age: new(int32(30))},
 	"2": {ID: "2", Name: "Bob", Email: "bob@example.com", Age: new(int32(40))},
@@ -28,6 +32,27 @@ func NewServer() gen.StrictServerInterface {
 }
 
 type server struct{}
+
+// CreateUser implements gen.StrictServerInterface.
+func (s *server) CreateUser(ctx context.Context, request gen.CreateUserRequestObject) (gen.CreateUserResponseObject, error) {
+	if request.Body == nil {
+		return gen.CreateUser400Response{}, nil
+	}
+	u := *request.Body
+	var age *int32
+	if v, err := u.Age.Get(); err == nil {
+		age = new(v)
+	}
+
+	usersMu.Lock()
+	defer usersMu.Unlock()
+	if _, ok := users[u.Id]; ok {
+		return gen.CreateUser400Response{}, nil
+	}
+	users[u.Id] = user{ID: u.Id, Name: u.Name, Email: u.Email, Age: age}
+
+	return gen.CreateUser201Response{}, nil
+}
 
 // GetEmployees implements gen.StrictServerInterface.
 func (s *server) GetEmployees(ctx context.Context, request gen.GetEmployeesRequestObject) (gen.GetEmployeesResponseObject, error) {
@@ -64,7 +89,9 @@ func (s *server) GetEmployees(ctx context.Context, request gen.GetEmployeesReque
 
 // GetUserById implements gen.StrictServerInterface.
 func (s *server) GetUserById(ctx context.Context, request gen.GetUserByIdRequestObject) (gen.GetUserByIdResponseObject, error) {
+	usersMu.RLock()
 	user, ok := users[request.UserId]
+	usersMu.RUnlock()
 	if !ok {
 		return gen.GetUserById404Response{}, nil
 	}
@@ -72,7 +99,7 @@ func (s *server) GetUserById(ctx context.Context, request gen.GetUserByIdRequest
 		Id:    user.ID,
 		Name:  user.Name,
 		Email: user.Email,
-		Age:   nullable.NewNullableWithValue(*user.Age),
+		Age:   toNullableAge(user.Age),
 	}
 	return gen.GetUserById200JSONResponse(result), nil
 }
@@ -80,12 +107,14 @@ func (s *server) GetUserById(ctx context.Context, request gen.GetUserByIdRequest
 // GetUsers implements gen.StrictServerInterface.
 func (s *server) GetUsers(ctx context.Context, request gen.GetUsersRequestObject) (gen.GetUsersResponseObject, error) {
 	var result gen.Users
+	usersMu.RLock()
+	defer usersMu.RUnlock()
 	for _, user := range users {
 		result = append(result, gen.User{
 			Id:    user.ID,
 			Name:  user.Name,
 			Email: user.Email,
-			Age:   nullable.NewNullableWithValue(*user.Age),
+			Age:   toNullableAge(user.Age),
 		})
 	}
 	slices.SortFunc(result, func(a, b gen.User) int {
@@ -98,3 +127,11 @@ func (s *server) GetUsers(ctx context.Context, request gen.GetUsersRequestObject
 }
 
 var _ gen.StrictServerInterface = (*server)(nil)
+
+// toNullableAge returns a null age when a user was created without one.
+func toNullableAge(age *int32) nullable.Nullable[int32] {
+	if age == nil {
+		return nullable.NewNullNullable[int32]()
+	}
+	return nullable.NewNullableWithValue(*age)
+}
